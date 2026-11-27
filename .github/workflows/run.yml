@@ -1,0 +1,33 @@
+name: Task runner
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"   # every 30 min + random 0-10 min delay = 20-40 min gaps
+  workflow_dispatch:
+
+concurrency:
+  group: task-runner
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run
+        run: python main.py
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          SESSION_STRING: ${{ secrets.SESSION_STRING }}
+          TARGET_BOT: ${{ secrets.TARGET_BOT }}
+          DEBUG: ${{ secrets.DEBUG }}
