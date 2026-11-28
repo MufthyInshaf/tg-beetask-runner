@@ -91,7 +91,7 @@ async def report(text, m=None):
     msg = f"⚠️ {text}"
     if m is not None:
         msg += "\n" + describe(m)
-    log(msg)
+    log("problem reported to Saved Messages")
     try:
         await client.send_message("me", msg[:4000])
     except Exception:
@@ -194,7 +194,7 @@ async def visit(url):
             ) as r:
                 await r.read()
     except Exception as e:
-        log("visit request error (continuing):", e)
+        log("visit request error (continuing):", type(e).__name__)
     wait = random.randint(35, 65)
     log(f"staying on site {wait}s")
     await asyncio.sleep(wait)
@@ -281,33 +281,81 @@ async def h_channel(m):
     await asyncio.sleep(3)
 
 
-async def h_bot(m):
-    url, _ = await first_link(m)
-    if not url:
-        raise RuntimeError("no link on first button")
-    p = parse_tg(await resolve_tg(url))
+def extract_tg_link(m):
+    """Find a t.me link in the message text (hyperlink) or in its buttons."""
+    if not m:
+        return None
+    try:
+        for ent, txt in m.get_entities_text():
+            if isinstance(ent, types.MessageEntityTextUrl) and TG_RE.match(ent.url or ""):
+                return ent.url
+            if isinstance(ent, types.MessageEntityUrl) and TG_RE.match(txt or ""):
+                return txt
+    except Exception:
+        pass
+    for b in buttons(m):
+        if b.url and TG_RE.match(b.url):
+            return b.url
+    return None
+
+
+async def bot_reply(name, after_id, timeout=25):
+    """Wait for a new incoming message from bot `name` (returns the newest)."""
+    end = time.time() + timeout
+    while time.time() < end:
+        await asyncio.sleep(2)
+        new = [x for x in await client.get_messages(name, limit=5)
+               if not x.out and x.id > after_id]
+        if new:
+            await asyncio.sleep(2)  # let multi-message replies finish
+            new = [x for x in await client.get_messages(name, limit=5)
+                   if not x.out and x.id > after_id]
+            return new[0]           # newest first
+    return None
+
+
+async def start_bot(link):
+    """Open a t.me/<bot>?start=<param> link: send /start <param> to that bot."""
+    p = parse_tg(await resolve_tg(link))
     if not p or p[0] != "user":
-        raise RuntimeError("first button is not a bot link")
+        raise RuntimeError("link is not a bot link")
     _, name, start = p
     sent = await client.send_message(name, f"/start {start}" if start else "/start")
-    reply = None
-    end = time.time() + 25
-    while time.time() < end and not reply:
-        await asyncio.sleep(2)
-        for x in await client.get_messages(name, limit=5):
-            if not x.out and x.id > sent.id:
-                reply = x
-                break
+    return name, await bot_reply(name, sent.id)
+
+
+async def h_bot(m):
+    btns = buttons(m)
+    # step 1: "Start the Bot" button -> open that bot and send /start
+    start_btn = next((b for b in btns if b.url and "start" in b.text.lower()), None) \
+        or next((b for b in btns if b.url), None)
+    if not start_btn:
+        raise RuntimeError("'Start the Bot' button not found")
+    await start_bot(start_btn.url)
+    await asyncio.sleep(random.randint(2, 4))
+
+    # step 2: back on the reward bot, press "Started"
+    started = find_btn(m, ["started"])
+    if not started:
+        raise RuntimeError("'Started' button not found")
+    prev = sig(await last_incoming())
+    await safe_click(started)
+    task2 = await wait_change(prev, 20) or await last_incoming()
+
+    # step 3: message "FORWARD a message from that bot" has a link -> open it
+    link = extract_tg_link(task2) or extract_tg_link(await last_incoming())
+    if not link:
+        raise RuntimeError("forward-task link not found")
+    name, reply = await start_bot(link)
+    if not reply:  # bot did not answer again: use its latest message
+        old = [x for x in await client.get_messages(name, limit=10) if not x.out]
+        reply = old[0] if old else None
     if not reply:
-        raise RuntimeError(f"no reply from @{name}")
-    await asyncio.sleep(2)
-    reply = await last_incoming(name) or reply
+        raise RuntimeError("no message received from the bot")
+
+    # step 4: forward that bot's message to the reward bot
     await client.forward_messages(BOT, reply)
     await asyncio.sleep(random.randint(3, 5))
-    b = await find_recent_btn(("started", "start", "done", "joined", "verify", "check"))
-    if b:
-        await safe_click(b)
-    await asyncio.sleep(3)
 
 
 SECTIONS = [
