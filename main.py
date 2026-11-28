@@ -233,27 +233,41 @@ async def first_link(m):
 
 
 # ---------------------------------------------------------------- menu
-async def open_menu(keyword):
-    prev = sig(await last_incoming())
-    await client.send_message(BOT, "/start")
-    await wait_change(prev, 20)
-    btn = await find_menu_btn(keyword)
-    if not btn:
-        raise RuntimeError(f"menu button '{keyword}' not found")
-    prev = sig(await last_incoming())
-    await client.send_message(BOT, btn.text)
-    m = await wait_change(prev, 25)
-    return await press_check(m)
+_menu_cache = {}
+_sent_start = False
 
 
 async def find_menu_btn(keyword):
-    for m in await client.get_messages(BOT, limit=8):
+    for m in await client.get_messages(BOT, limit=40):
         if m.out:
             continue
         b = find_btn(m, [keyword], reply_kb=True)
         if b:
             return b
     return None
+
+
+async def open_menu(keyword):
+    """Press a main-menu button. /start is sent only if the menu keyboard
+    cannot be found, and at most once per run."""
+    global _sent_start
+    text = _menu_cache.get(keyword)
+    if not text:
+        btn = await find_menu_btn(keyword)
+        if not btn and not _sent_start:
+            _sent_start = True
+            prev = sig(await last_incoming())
+            await client.send_message(BOT, "/start")
+            await wait_change(prev, 20)
+            btn = await find_menu_btn(keyword)
+        if not btn:
+            raise RuntimeError(f"menu button '{keyword}' not found")
+        text = btn.text
+        _menu_cache[keyword] = text
+    prev = sig(await last_incoming())
+    await client.send_message(BOT, text)
+    m = await wait_change(prev, 25)
+    return await press_check(m)
 
 
 # ---------------------------------------------------------------- handlers
