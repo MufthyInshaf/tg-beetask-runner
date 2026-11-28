@@ -31,4 +31,4 @@ jobs:
           SESSION_STRING: ${{ secrets.SESSION_STRING }}
           TARGET_BOT: ${{ secrets.TARGET_BOT }}
           DEBUG: ${{ secrets.DEBUG }}
-          JITTER_MAX: "0"
+          
