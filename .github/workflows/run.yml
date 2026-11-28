@@ -1,9 +1,7 @@
 name: Task runner
 
 on:
-  schedule:
-    - cron: "*/30 * * * *"   # every 30 min + random 0-10 min delay = 20-40 min gaps
-  workflow_dispatch:
+  workflow_dispatch:   # triggered by cron-job.org (GitHub's own schedule is not punctual)
 
 concurrency:
   group: task-runner
@@ -31,4 +29,4 @@ jobs:
           SESSION_STRING: ${{ secrets.SESSION_STRING }}
           TARGET_BOT: ${{ secrets.TARGET_BOT }}
           DEBUG: ${{ secrets.DEBUG }}
-          
+          JITTER_MAX: "0"   # cron-job.org already fires on time
