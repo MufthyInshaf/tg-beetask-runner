@@ -25,6 +25,8 @@ BOT = os.environ["TARGET_BOT"].strip().lstrip("@")      # secret
 JITTER = int(os.getenv("JITTER_MAX", "600"))            # random start delay (sec)
 MAX_TASKS = int(os.getenv("MAX_TASKS", "15"))           # max tasks per section per run
 DEBUG = os.getenv("DEBUG", "0") == "1"
+MAX_RUNTIME = int(os.getenv("MAX_RUNTIME", "1200"))  # stop starting new tasks after this many seconds
+START = time.time()
 
 NO_TASK_WORDS = ("no more", "no ads", "no tasks", "not available", "no new")
 DONE_WORDS = ("joined", "started", "visited", "done", "verify", "check")
@@ -382,6 +384,9 @@ SECTIONS = [
 async def run_section(name, keyword, handler):
     done, last = 0, None
     for _ in range(MAX_TASKS):
+        if time.time() - START > MAX_RUNTIME:
+            log(f"[{name}] time limit reached, stopping this run")
+            break
         m = await open_menu(keyword)
         if no_task(m):
             log(f"[{name}] no more tasks")
