@@ -28,6 +28,7 @@ JITTER = int(os.getenv("JITTER_MAX", "0"))                # random start delay (
 MAX_TASKS = int(os.getenv("MAX_TASKS", "15"))             # max tasks per section per run
 MAX_RUNTIME = int(os.getenv("MAX_RUNTIME", "1380"))       # no new task after this many sec
 VISIT_WAIT = int(os.getenv("VISIT_WAIT", "120"))          # stay time after "Open Link"
+VISIT_MAX_WAIT = int(os.getenv("VISIT_MAX_WAIT", "300"))  # max time on one visit page (sec)
 LOG_KEEP = int(os.getenv("LOG_KEEP", "3000"))             # max chars kept in the log message
 TZ = timezone(timedelta(hours=float(os.getenv("TZ_OFFSET", "5.5"))))  # Sri Lanka
 
@@ -41,6 +42,7 @@ TG_RE = re.compile(r"^(https?://(t|telegram)\.me/|tg://)", re.I)
 client = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
 START = time.time()
 stats = {}
+visit_info = ""      # short description of the last visit (for the log)
 
 
 def log(*a):
@@ -313,7 +315,85 @@ def extract_tg_link(m):
     return None
 
 
-async def visit(url):
+async def page_text(page):
+    """Visible text of the page and all its frames."""
+    parts = []
+    for fr in page.frames:
+        try:
+            parts.append(await fr.evaluate("document.body ? document.body.innerText : ''"))
+        except Exception:
+            pass
+    return "\n".join(parts)
+
+
+async def _close_page(pg):
+    try:
+        await pg.close()
+    except Exception:
+        pass
+
+
+async def visit_browser(url):
+    """Open the link in a real (headless) browser so the page's JavaScript
+    countdown ("Stay on this page for N seconds") runs. Returns a short info text."""
+    from playwright.async_api import async_playwright
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
+        )
+        try:
+            ctx = await browser.new_context(
+                user_agent=UA["User-Agent"],
+                viewport={"width": 412, "height": 915},
+                is_mobile=True,
+                has_touch=True,
+                locale="en-US",
+            )
+            await ctx.add_init_script(
+                "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
+            )
+            page = await ctx.new_page()
+            ctx.on("page", lambda pg: asyncio.ensure_future(_close_page(pg)))  # close popups
+            try:
+                await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            except Exception as e:
+                log("page load problem (continuing):", type(e).__name__)
+
+            t0 = time.time()
+            seen, first, remaining, tick = False, "", None, 0
+            while time.time() - t0 < VISIT_MAX_WAIT:
+                await asyncio.sleep(3)
+                tick += 1
+                txt = await page_text(page)
+                mm = re.search(r"stay on this page for\s*(\d+)", txt, re.I)
+                if mm:
+                    seen = True
+                    remaining = int(mm.group(1))
+                    if not first:
+                        first = " ".join(txt.split())[:100]
+                    if remaining <= 0:
+                        break
+                elif seen:
+                    break                     # banner gone -> timer finished
+                elif time.time() - t0 >= VISIT_WAIT:
+                    break                     # no timer text found: waited long enough
+                if tick % 5 == 0:             # small activity so the page counts the visit
+                    try:
+                        await page.mouse.wheel(0, 250)
+                    except Exception:
+                        pass
+            await asyncio.sleep(random.randint(3, 6))
+            final = " ".join((await page_text(page)).split())[:100]
+            waited = int(time.time() - t0)
+            return f"[Visit page] timer seen: {seen}; waited {waited}s; first: '{first}'; end: '{final}'"
+        finally:
+            await browser.close()
+
+
+async def visit_plain(url):
+    """Fallback: plain HTTP request (no JavaScript) + fixed wait."""
     try:
         async with aiohttp.ClientSession(headers=UA) as s:
             async with s.get(
@@ -322,9 +402,21 @@ async def visit(url):
                 await r.read()
     except Exception as e:
         log("visit request error (continuing):", type(e).__name__)
-    wait = VISIT_WAIT + random.randint(3, 15)    # no other task for ~2 minutes
-    log(f"staying on the site {wait}s")
+    wait = VISIT_WAIT + random.randint(3, 15)
+    log(f"staying on the site {wait}s (plain request)")
     await asyncio.sleep(wait)
+
+
+async def visit(url):
+    global visit_info
+    try:
+        visit_info = await visit_browser(url)
+        log("visit finished (browser)")
+        return
+    except Exception as e:
+        log("browser visit failed, using plain request:", type(e).__name__)
+        visit_info = f"[Visit page] browser failed: {type(e).__name__}, plain request used"
+    await visit_plain(url)
 
 
 async def join_channel(url):
@@ -466,7 +558,7 @@ async def h_bot(m):
 SECTIONS = [
     ("Channels", "join channels", h_channel, 0),
     ("Bots", "join bots", h_bot, 0),
-    ("Visit", "visit sites", h_visit, 200),
+    ("Visit", "visit sites", h_visit, VISIT_MAX_WAIT + 90),
 ]
 
 
@@ -495,7 +587,8 @@ async def run_section(name, keyword, handler, reserve):
             if amt is None:
                 if not shown_unpaid:
                     shown_unpaid = True
-                    await report(f"[{name}] no reward message seen after the task",
+                    extra = f"\n{visit_info}" if name == "Visit" else ""
+                    await report(f"[{name}] no reward message seen after the task{extra}",
                                  await last_incoming())
             else:
                 paid += 1
