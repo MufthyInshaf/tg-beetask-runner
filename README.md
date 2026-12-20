@@ -1,4 +1,4 @@
-# tg-task-runner
+# Tg-task-runner
 
 Small Telegram task runner built with Telethon, run on a schedule by GitHub Actions.
 
