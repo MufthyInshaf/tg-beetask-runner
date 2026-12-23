@@ -32,4 +32,5 @@ jobs:
           SESSION_STRING: ${{ secrets.SESSION_STRING }}
           TARGET_BOT: ${{ secrets.TARGET_BOT }}
           DEBUG: ${{ secrets.DEBUG }}
+          LEAVE_AFTER_HOURS: "24"   # leave joined channels after this many hours (0 = never)
           JITTER_MAX: "0"   # cron-job.org already fires on time
