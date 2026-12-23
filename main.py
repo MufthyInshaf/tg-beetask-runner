@@ -4,26 +4,35 @@ All private values come from environment variables / GitHub Secrets.
 Nothing private is stored in this file.
 """
 import asyncio
+import contextlib
 import os
 import random
 import re
 import sys
 import time
 import traceback
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urljoin, urlparse
 
 import aiohttp
 from telethon import TelegramClient, errors, types
 from telethon.sessions import StringSession
-from telethon.tl.functions.channels import JoinChannelRequest
-from telethon.tl.functions.messages import ImportChatInviteRequest
+from telethon.tl.functions.channels import (
+    GetParticipantRequest,
+    JoinChannelRequest,
+    LeaveChannelRequest,
+)
+from telethon.tl.functions.messages import DeleteChatUserRequest, ImportChatInviteRequest
 from telethon.tl.types import InputMessagesFilterPinned
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 SESSION = os.environ["SESSION_STRING"]
-BOT = os.environ["TARGET_BOT"].strip().lstrip("@")        # secret
+BOTS = [x.strip().lstrip("@") for x in os.environ["TARGET_BOT"].split(",") if x.strip()]  # secret, comma separated
+VISIT_PARALLEL = int(os.getenv("VISIT_PARALLEL", "3"))     # browsers open at the same time
+LEAVE_AFTER_HOURS = float(os.getenv("LEAVE_AFTER_HOURS") or "24")  # 0 = never leave
+MAX_QUEUE = 80                                            # size limit of the auto-leave list
 JITTER = int(os.getenv("JITTER_MAX", "0"))                # random start delay (sec)
 MAX_TASKS = int(os.getenv("MAX_TASKS", "15"))             # max tasks per section per run
 MAX_RUNTIME = int(os.getenv("MAX_RUNTIME", "1380"))       # no new task after this many sec
@@ -42,11 +51,23 @@ TG_RE = re.compile(r"^(https?://(t|telegram)\.me/|tg://)", re.I)
 client = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
 START = time.time()
 stats = {}
-visit_info = ""      # short description of the last visit (for the log)
+cur_bot = ContextVar("cur_bot")        # bot handled by the current task
+cur_idx = ContextVar("cur_idx", default=0)
+
+
+def bot():
+    return cur_bot.get()
+
+
+def bot_label():
+    """Short private label for the Saved Messages log, e.g. BTC / SHIBA / LTC."""
+    return re.sub(r"(?i)^clickbee|bot$", "", bot()) or "main"
+visit_info = {}      # bot -> short description of its last visit (for the log)
 
 
 def log(*a):
-    print(time.strftime("%H:%M:%S"), *a, flush=True)
+    tag = f"[b{cur_idx.get()}]" if cur_idx.get() else ""
+    print(time.strftime("%H:%M:%S"), tag, *a, flush=True)
 
 
 # ------------------------------------------------- single Saved Messages log
@@ -125,7 +146,7 @@ def find_btn(m, words, reply_kb=None):
 
 
 async def find_recent_btn(words, limit=8):
-    for m in await client.get_messages(BOT, limit=limit):
+    for m in await client.get_messages(bot(), limit=limit):
         if m.out:
             continue
         b = find_btn(m, words)
@@ -137,7 +158,7 @@ async def find_recent_btn(words, limit=8):
 async def find_task_btn(m, words):
     """Look for a button on the task message itself (fresh copy) first."""
     try:
-        cur = await client.get_messages(BOT, ids=m.id)
+        cur = await client.get_messages(bot(), ids=m.id)
     except Exception:
         cur = None
     for x in (cur, m):
@@ -166,7 +187,8 @@ async def report(text, m=None):
     note(msg)
 
 
-async def last_incoming(peer=BOT):
+async def last_incoming(peer=None):
+    peer = peer or bot()
     for m in await client.get_messages(peer, limit=8):
         if not m.out:
             return m
@@ -216,13 +238,13 @@ async def wait_reward(base_id, timeout=30):
     """Wait for a 'You've earned X TRX' message newer than base_id."""
     end = time.time() + timeout
     while True:
-        for x in await client.get_messages(BOT, limit=8):
+        for x in await client.get_messages(bot(), limit=8):
             if x.out or x.id <= base_id:
                 continue
             t = x.raw_text or ""
             if re.search(r"earned|congratulations", t, re.I):
-                mm = re.search(r"([0-9]*\.[0-9]+|[0-9]+)\s*TRX", t, re.I)
-                return float(mm.group(1)) if mm else 0.0
+                mm = re.search(r"earned\s*([0-9]*\.[0-9]+|[0-9]+)\s*([A-Za-z]{2,6})", t, re.I)
+                return (float(mm.group(1)), mm.group(2).upper()) if mm else (0.0, "")
         if time.time() > end:
             return None
         await asyncio.sleep(2)
@@ -408,15 +430,142 @@ async def visit_plain(url):
 
 
 async def visit(url):
-    global visit_info
     try:
-        visit_info = await visit_browser(url)
+        visit_info[bot()] = await visit_browser(url)
         log("visit finished (browser)")
         return
     except Exception as e:
         log("browser visit failed, using plain request:", type(e).__name__)
-        visit_info = f"[Visit page] browser failed: {type(e).__name__}, plain request used"
+        visit_info[bot()] = f"[Visit page] browser failed: {type(e).__name__}, plain request used"
     await visit_plain(url)
+
+
+# ------------------------------------------- auto-leave (joined channels)
+# Chats joined by this script are remembered in ONE Saved Messages message and
+# left again after LEAVE_AFTER_HOURS. Chats you were already in are never touched.
+QUEUE_MARK = "🗂 Auto-leave list"
+leave_queue = []      # [kind ("ch"/"gr"), chat id, access hash, joined unix time]
+queue_msg = None
+
+
+async def find_marked(mark, search):
+    def ok(m):
+        return m is not None and (m.raw_text or "").startswith(mark)
+
+    for kwargs in ({"filter": InputMessagesFilterPinned}, {"search": search}, {}):
+        try:
+            async for m in client.iter_messages("me", limit=100 if not kwargs else 10, **kwargs):
+                if ok(m):
+                    return m
+        except Exception:
+            pass
+    return None
+
+
+async def load_queue():
+    global queue_msg
+    queue_msg = await find_marked(QUEUE_MARK, "Auto-leave list")
+    leave_queue.clear()
+    if queue_msg:
+        for line in (queue_msg.raw_text or "").splitlines()[1:]:
+            parts = line.strip().split(":")
+            if len(parts) == 4:
+                try:
+                    leave_queue.append([parts[0], int(parts[1]), int(parts[2]), int(parts[3])])
+                except ValueError:
+                    pass
+
+
+async def save_queue():
+    global queue_msg
+    text = QUEUE_MARK + " (managed by the script, do not edit)\n" + "\n".join(
+        f"{k}:{i}:{h}:{t}" for k, i, h, t in leave_queue
+    )
+    try:
+        if queue_msg:
+            await client.edit_message("me", queue_msg, text)
+        else:
+            queue_msg = await client.send_message("me", text)
+            try:
+                await client.pin_message("me", queue_msg, notify=False)
+            except Exception:
+                pass
+    except errors.MessageNotModifiedError:
+        pass
+    except Exception as e:
+        log("could not save the auto-leave list:", type(e).__name__)
+
+
+async def is_member(ent):
+    """True if we are already in this chat. When unsure: True (never auto-leave)."""
+    if not isinstance(ent, types.Channel):
+        return True
+    try:
+        await client(GetParticipantRequest(ent, types.InputPeerSelf()))
+        return True
+    except errors.UserNotParticipantError:
+        return False
+    except Exception:
+        return True
+
+
+async def leave_entry(e):
+    """Leave one chat. True = finished (drop it from the list), False = retry next run."""
+    kind, cid, h, ts = e
+    try:
+        if kind == "ch":
+            await client(LeaveChannelRequest(types.InputChannel(cid, h)))
+        else:
+            await client(DeleteChatUserRequest(cid, types.InputUserSelf()))
+        return True
+    except (errors.UserNotParticipantError, errors.ChannelPrivateError,
+            errors.ChannelInvalidError, errors.ChatIdInvalidError,
+            errors.PeerIdInvalidError):
+        return True                      # already left / no longer exists
+    except errors.FloodWaitError as ex:
+        await asyncio.sleep(min(ex.seconds + 1, 60))
+        return False
+    except Exception as ex:
+        log("leave problem:", type(ex).__name__)
+        return time.time() - ts > 3 * 86400   # give up after 3 days
+
+
+async def remember_chat(ent):
+    if LEAVE_AFTER_HOURS <= 0:
+        return
+    if isinstance(ent, types.Channel):
+        kind, cid, h = "ch", ent.id, int(ent.access_hash or 0)
+    elif isinstance(ent, types.Chat):
+        kind, cid, h = "gr", ent.id, 0
+    else:
+        return
+    if any(e[0] == kind and e[1] == cid for e in leave_queue):
+        return
+    leave_queue.append([kind, cid, h, int(time.time())])
+    if len(leave_queue) > MAX_QUEUE:     # list message is size limited: leave the oldest now
+        await leave_entry(leave_queue.pop(0))
+    await save_queue()
+
+
+async def leave_expired():
+    if LEAVE_AFTER_HOURS <= 0 or not leave_queue:
+        return
+    limit, now = LEAVE_AFTER_HOURS * 3600, time.time()
+    keep, left = [], 0
+    for e in leave_queue:
+        if now - e[3] < limit:
+            keep.append(e)
+            continue
+        if await leave_entry(e):
+            left += 1
+        else:
+            keep.append(e)
+        await asyncio.sleep(random.randint(2, 5))
+    leave_queue[:] = keep
+    await save_queue()
+    if left:
+        log(f"left {left} chat(s) after {LEAVE_AFTER_HOURS:g}h")
+        note(f"🚪 left {left} chat(s) after {LEAVE_AFTER_HOURS:g}h")
 
 
 async def join_channel(url):
@@ -426,9 +575,16 @@ async def join_channel(url):
     kind, val, _ = p
     try:
         if kind == "invite":
-            await client(ImportChatInviteRequest(val))
+            res = await client(ImportChatInviteRequest(val))
+            chats = getattr(res, "chats", None) or []
+            if chats:
+                await remember_chat(chats[0])
         else:
-            await client(JoinChannelRequest(await client.get_entity(val)))
+            ent = await client.get_entity(val)
+            was_member = await is_member(ent)
+            await client(JoinChannelRequest(ent))
+            if not was_member:
+                await remember_chat(ent)
     except errors.UserAlreadyParticipantError:
         pass
     except errors.FloodWaitError as e:
@@ -463,11 +619,11 @@ async def start_bot(link):
 
 # ---------------------------------------------------------------- menu
 _menu_cache = {}
-_sent_start = False
+_sent_start = set()
 
 
 async def find_menu_btn(keyword):
-    for m in await client.get_messages(BOT, limit=40):
+    for m in await client.get_messages(bot(), limit=40):
         if m.out:
             continue
         b = find_btn(m, [keyword], reply_kb=True)
@@ -479,22 +635,21 @@ async def find_menu_btn(keyword):
 async def open_menu(keyword):
     """Press a main-menu button. /start is sent only if the menu keyboard
     cannot be found, and at most once per run."""
-    global _sent_start
-    text = _menu_cache.get(keyword)
+    text = _menu_cache.get((bot(), keyword))
     if not text:
         btn = await find_menu_btn(keyword)
-        if not btn and not _sent_start:
-            _sent_start = True
+        if not btn and bot() not in _sent_start:
+            _sent_start.add(bot())
             prev = sig(await last_incoming())
-            await client.send_message(BOT, "/start")
+            await client.send_message(bot(), "/start")
             await wait_change(prev, 20)
             btn = await find_menu_btn(keyword)
         if not btn:
             raise RuntimeError(f"menu button '{keyword}' not found")
         text = btn.text
-        _menu_cache[keyword] = text
+        _menu_cache[(bot(), keyword)] = text
     prev = sig(await last_incoming())
-    await client.send_message(BOT, text)
+    await client.send_message(bot(), text)
     m = await wait_change(prev, 25)
     return await press_check(m)
 
@@ -549,63 +704,99 @@ async def h_bot(m):
         raise RuntimeError("no message received from the bot")
 
     # step 4: forward that bot's message to the reward bot
-    await client.forward_messages(BOT, reply)
+    await client.forward_messages(bot(), reply)
     await asyncio.sleep(random.randint(3, 5))
 
 
-# fast tasks first; Visit Sites (2 min each) uses the remaining time
-# (name, menu keyword, handler, seconds to keep free before the time limit)
-SECTIONS = [
+FAST_SECTIONS = [
     ("Channels", "join channels", h_channel, 0),
     ("Bots", "join bots", h_bot, 0),
-    ("Visit", "visit sites", h_visit, VISIT_MAX_WAIT + 90),
 ]
 
 
-async def run_section(name, keyword, handler, reserve):
+async def run_section(name, keyword, handler, reserve, gate=None):
+    label = bot_label()
+    tag = f"{label} {name}"
     done = paid = errs = 0
-    earned = 0.0
+    earned, coin = 0.0, ""
     last = None
     shown_unpaid = False
     for _ in range(MAX_TASKS):
-        if time.time() - START > MAX_RUNTIME - reserve:
-            log(f"[{name}] time limit reached, stopping this section")
-            break
-        m = await open_menu(keyword)
-        if no_task(m):
-            log(f"[{name}] no more tasks")
-            break
-        key = (m.id, m.raw_text)
-        if key == last:
-            await report(f"[{name}] same task again, stopping", m)
-            break
-        last = key
-        try:
-            await handler(m)
-            done += 1
-            amt = await wait_reward(m.id, 30)
-            if amt is None:
-                if not shown_unpaid:
-                    shown_unpaid = True
-                    extra = f"\n{visit_info}" if name == "Visit" else ""
-                    await report(f"[{name}] no reward message seen after the task{extra}",
-                                 await last_incoming())
-            else:
-                paid += 1
-                earned += amt
-            log(f"[{name}] task {done} done")
-            errs = 0
-        except Exception as e:
-            await report(f"[{name}] error: {e}", m)
-            errs += 1
-            skip = find_btn(m, ("skip",))     # move on to the next task
-            if skip and errs < 3:
-                await safe_click(skip)
-                await asyncio.sleep(2)
-            else:
+        async with (gate or contextlib.nullcontext()):
+            if time.time() - START > MAX_RUNTIME - reserve:
+                log(f"[{name}] time limit reached, stopping this section")
                 break
-        await asyncio.sleep(random.randint(3, 8))
-    stats[name] = (done, paid, earned)
+            m = await open_menu(keyword)
+            if no_task(m):
+                log(f"[{name}] no more tasks")
+                break
+            key = (m.id, m.raw_text)
+            if key == last:
+                await report(f"[{tag}] same task again, stopping", m)
+                break
+            last = key
+            try:
+                await handler(m)
+                done += 1
+                res = await wait_reward(m.id, 30)
+                if res is None:
+                    if not shown_unpaid:
+                        shown_unpaid = True
+                        extra = f"\n{visit_info.get(bot(), '')}" if name == "Visit" else ""
+                        await report(f"[{tag}] no reward message seen after the task{extra}",
+                                     await last_incoming())
+                else:
+                    paid += 1
+                    earned += res[0]
+                    coin = coin or res[1]
+                log(f"[{name}] task {done} done")
+                errs = 0
+            except Exception as e:
+                await report(f"[{tag}] error: {e}", m)
+                errs += 1
+                skip = find_btn(m, ("skip",))     # move on to the next task
+                if skip and errs < 3:
+                    await safe_click(skip)
+                    await asyncio.sleep(2)
+                else:
+                    break
+            await asyncio.sleep(random.randint(3, 8))
+    stats[(label, name)] = (done, paid, earned, coin)
+
+
+async def in_bot(i, name, fn, *args):
+    """Run fn for one bot; the bot is stored in a ContextVar (task-local)."""
+    cur_bot.set(name)
+    cur_idx.set(i + 1)
+    return await fn(*args)
+
+
+async def fast_sections():
+    for name, kw, h, reserve in FAST_SECTIONS:
+        try:
+            await run_section(name, kw, h, reserve)
+        except Exception:
+            await report(f"[{bot_label()} {name}] crashed:\n{traceback.format_exc()[-1200:]}")
+
+
+async def visit_section(gate):
+    try:
+        await run_section("Visit", "visit sites", h_visit, VISIT_MAX_WAIT + 90, gate)
+    except Exception:
+        await report(f"[{bot_label()} Visit] crashed:\n{traceback.format_exc()[-1200:]}")
+
+
+def summary_text():
+    by_bot = {}
+    for (label, name), v in stats.items():
+        by_bot.setdefault(label, []).append((name,) + v)
+    lines = []
+    for label, items in by_bot.items():
+        parts = " · ".join(f"{n} {d}/{p}" for n, d, p, e, c in items)
+        total = sum(e for _, _, _, e, _ in items)
+        coin = next((c for *_, c in items if c), "")
+        lines.append(f"{label}: {parts} · +{total:.8g} {coin}".rstrip())
+    return "✅ " + "\n".join(lines)
 
 
 async def main():
@@ -618,15 +809,21 @@ async def main():
         print("SESSION_STRING is invalid or expired")
         sys.exit(1)
     try:
-        for name, kw, h, reserve in SECTIONS:
-            try:
-                await run_section(name, kw, h, reserve)
-            except Exception:
-                await report(f"[{name}] crashed:\n{traceback.format_exc()[-1200:]}")
-        total = sum(v[2] for v in stats.values())
-        parts = [f"{n} {d}/{p}" for n, (d, p, _) in stats.items()]
-        note("✅ " + " · ".join(parts) + f" · +{total:.6f} TRX")
-        log("summary:", {k: v[:2] for k, v in stats.items()})
+        log(f"{len(BOTS)} bot(s)")
+        try:
+            await load_queue()
+            await leave_expired()
+        except Exception:
+            await report(f"auto-leave step failed:\n{traceback.format_exc()[-600:]}")
+        # 1) quick tasks (channels, bots): one bot after another
+        for i, name in enumerate(BOTS):
+            await asyncio.gather(in_bot(i, name, fast_sections))
+        # 2) visit tasks (long timers): all bots at the same time, limited browsers
+        gate = asyncio.Semaphore(VISIT_PARALLEL)
+        await asyncio.gather(*[in_bot(i, name, visit_section, gate)
+                               for i, name in enumerate(BOTS)])
+        note(summary_text())
+        log("summary:", {f"{k[0]}-{k[1]}": v[:2] for k, v in stats.items()})
     finally:
         try:
             await flush_log()
