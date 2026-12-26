@@ -476,13 +476,19 @@ async def h_channel(m):
 
 
 async def h_message_bot(m):
-    """Message Bot -> Start it -> press 'Started' FIRST -> the task bot then
-    asks to forward a message YOU sent to that bot (not its reply) -> forward
-    that outgoing message -> reward."""
+    """Message Bot -> start it and capture ITS reply -> press 'Started' FIRST
+    -> the task bot then shows a 'Forward proof' prompt -> forward the BOT's
+    reply (confirmed by testing; forwarding the user's own outgoing message
+    does not pay out) -> reward."""
     b = pick_link_button(m)
     if not b:
         raise RuntimeError("'Message Bot' button not found")
-    name, sent_msg = await start_bot_get_sent(b.url)
+    name, reply = await start_bot(b.url)
+    if not reply:
+        old_msgs = [x for x in await client.get_messages(name, limit=10) if not x.out]
+        reply = old_msgs[0] if old_msgs else None
+    if not reply:
+        raise RuntimeError(f"no message received from @{name}")
 
     started = await find_task_btn(m, ("started",))
     if not started:
@@ -491,7 +497,7 @@ async def h_message_bot(m):
     await safe_click(started)
     await wait_change(prev, 20)   # the "Forward proof" instruction message
 
-    await client.forward_messages(BOT, sent_msg)
+    await client.forward_messages(BOT, reply)
     await asyncio.sleep(random.randint(3, 5))
 
 
