@@ -394,6 +394,7 @@ async def join_channel(url, hold_hours):
 
 
 async def start_bot(link, timeout=25):
+    """Send /start to the target bot and return (name, its reply)."""
     p = parse_tg(await resolve_tg(link))
     if not p or p[0] != "user":
         raise RuntimeError("link is not a bot link")
@@ -410,6 +411,18 @@ async def start_bot(link, timeout=25):
                    if not x.out and x.id > sent.id]
             return name, new[0]
     return name, None
+
+
+async def start_bot_get_sent(link, settle=3):
+    """Send /start to the target bot and return (name, the message WE sent),
+    for tasks that want proof you messaged that bot rather than its reply."""
+    p = parse_tg(await resolve_tg(link))
+    if not p or p[0] != "user":
+        raise RuntimeError("link is not a bot link")
+    _, name, start = p
+    sent = await client.send_message(name, f"/start {start}" if start else "/start")
+    await asyncio.sleep(settle)   # give the bot a moment to register /start
+    return name, sent
 
 
 # ---------------------------------------------------------------- menu
@@ -463,22 +476,23 @@ async def h_channel(m):
 
 
 async def h_message_bot(m):
+    """Message Bot -> Start it -> press 'Started' FIRST -> the task bot then
+    asks to forward a message YOU sent to that bot (not its reply) -> forward
+    that outgoing message -> reward."""
     b = pick_link_button(m)
     if not b:
         raise RuntimeError("'Message Bot' button not found")
-    name, reply = await start_bot(b.url)
-    if not reply:
-        old = [x for x in await client.get_messages(name, limit=10) if not x.out]
-        reply = old[0] if old else None
-    if not reply:
-        raise RuntimeError(f"no message received from @{name}")
-    await client.forward_messages(BOT, reply)
-    await asyncio.sleep(random.randint(3, 5))
-    # per the ad's own steps, "Started" is pressed AFTER forwarding
+    name, sent_msg = await start_bot_get_sent(b.url)
+
     started = await find_task_btn(m, ("started",))
-    if started:
-        await safe_click(started)
-    await asyncio.sleep(3)
+    if not started:
+        raise RuntimeError("'Started' button not found")
+    prev = sig(await last_incoming())
+    await safe_click(started)
+    await wait_change(prev, 20)   # the "Forward proof" instruction message
+
+    await client.forward_messages(BOT, sent_msg)
+    await asyncio.sleep(random.randint(3, 5))
 
 
 FINISH_WORDS = ("watched", "finish", "done", "claim", "complete", "collect", "ok", "continue")
